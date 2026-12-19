@@ -43,8 +43,7 @@
 ├── edgeone.json                   # Makers 配置：Node 版本、边缘缓存、函数超时
 └── cloud-functions
     ├── _lib
-    │   ├── core.js                # 公共逻辑：TXT 列表缓存、随机选图、图片代理
-    │   └── challenge.js           # 主机商浏览器校验（slowAES / __test Cookie）求解
+    │   └── core.js                # 公共逻辑：浏览器校验求解、TXT 列表缓存、随机选图、图片代理
     ├── api
     │   ├── pc.js                  # /api/pc
     │   ├── pe.js                  # /api/pe
