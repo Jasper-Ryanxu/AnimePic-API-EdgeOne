@@ -10,8 +10,8 @@
  */
 
 const DEFAULT_ORIGIN = 'https://image.oak-ms.top';
-const DEFAULT_LIST_TTL_MS = 60 * 1000; // TXT 列表缓存 60 秒
-const DEFAULT_LIST_STALE_MS = 10 * 60 * 1000; // 源站异常时允许使用陈旧列表 10 分钟
+const DEFAULT_LIST_TTL_MS = 5 * 60 * 1000; // TXT 列表缓存 5 分钟
+const DEFAULT_LIST_STALE_MS = 30 * 60 * 1000; // 源站异常时允许使用陈旧列表 30 分钟
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 12 * 1000;
 const IMAGE_CACHE_SECONDS = 31536000; // 文件名全局递增不复用，图片可缓存一年
 const ACCELERATOR_HEADER = 'EdgeOne-Makers';
@@ -755,12 +755,91 @@ export async function handleInfoRequest(context) {
         pc: ['/api/pc', '/api/pc?type=young', '/api/pc?json=1'],
         pe: ['/api/pe', '/api/pe?type=young', '/api/pe?json=1'],
         auto: ['/api/auto', '/api/auto?json=1'],
+        list: '/api/list',
         image: '/uploads/<id>.<ext>',
       },
       lists,
     },
     200,
     undefined,
+    request.method === 'HEAD'
+  );
+}
+
+/* ---------------- /api/list ---------------- */
+
+/**
+ * 图库全量路径列表（供缓存预热脚本与调试使用）。
+ * /api/list              默认 auto：pc/images + pe/images 合并去重
+ * /api/list?folder=pc    仅横图全量列表
+ * /api/list?folder=pe    仅竖图全量列表
+ * /api/list?format=txt   返回纯文本，每行一个加速站图片地址
+ */
+export async function handleListRequest(context) {
+  captureContextEnv(context);
+  const request = context && context.request;
+  if (!request) {
+    return new Response('Bad Request', { status: 400 });
+  }
+  const early = preflight(request);
+  if (early) return early;
+
+  const reqUrl = new URL(request.url);
+  const folderParam = (reqUrl.searchParams.get('folder') || 'auto').toLowerCase();
+  const format = (reqUrl.searchParams.get('format') || 'json').toLowerCase();
+  const folders = folderParam === 'pc' ? ['pc'] : folderParam === 'pe' ? ['pe'] : ['pc', 'pe'];
+
+  const settled = await Promise.allSettled(
+    folders.map((folder) => loadList(folder, 'images'))
+  );
+
+  const paths = [];
+  const seen = new Set();
+  let lastError = null;
+  for (const item of settled) {
+    if (item.status === 'fulfilled') {
+      for (const line of item.value.lines) {
+        const p = extractAcceleratedPath(line);
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          paths.push(p);
+        }
+      }
+    } else {
+      lastError = item.reason;
+    }
+  }
+
+  const commonHeaders = {
+    'X-Accelerator': ACCELERATOR_HEADER,
+    'Access-Control-Allow-Origin': '*',
+  };
+
+  if (paths.length === 0 && lastError) {
+    console.error('[list] all lists failed:', lastError && lastError.message);
+    return textError(502, 'upstream unavailable', 'no-store', { 'Retry-After': '1' });
+  }
+
+  const origin = getPublicOrigin(request);
+  const urls = paths.map((p) => origin + p);
+
+  if (format === 'txt') {
+    const body = urls.join('\n') + (urls.length ? '\n' : '');
+    return new Response(request.method === 'HEAD' ? null : body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-List-Count': String(urls.length),
+        ...commonHeaders,
+      },
+    });
+  }
+
+  return jsonResponse(
+    { count: urls.length, base: origin, urls },
+    200,
+    { ...commonHeaders, 'X-List-Count': String(urls.length) },
     request.method === 'HEAD'
   );
 }
