@@ -1,0 +1,18 @@
+{
+  "nodeVersion": "22.11.0",
+  "caches": [
+    {
+      "source": "/uploads/*",
+      "cacheTtl": 7776000
+    },
+    {
+      "source": "/api/*",
+      "cacheTtl": 0
+    }
+  ],
+  "cloudFunctions": {
+    "nodejs": {
+      "maxDuration": 60
+    }
+  }
+}
