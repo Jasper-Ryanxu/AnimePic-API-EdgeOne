@@ -9,12 +9,19 @@
  * 3. 输出格式与原站 PHP 接口保持完全一致（302 跳转 / ?json=1 返回 {"url": "..."} / 404 文本）。
  */
 
+import { detectChallenge, solveChallenge } from './challenge.js';
+
 const DEFAULT_ORIGIN = 'https://image.oak-ms.top';
 const DEFAULT_LIST_TTL_MS = 60 * 1000; // TXT 列表缓存 60 秒
 const DEFAULT_LIST_STALE_MS = 10 * 60 * 1000; // 源站异常时允许使用陈旧列表 10 分钟
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 12 * 1000;
 const IMAGE_CACHE_SECONDS = 31536000; // 文件名全局递增不复用，图片可缓存一年
 const ACCELERATOR_HEADER = 'EdgeOne-Makers';
+// 使用常见浏览器 UA，降低被主机商浏览器校验拦截的概率；仍被拦截时会自动完成校验
+const ORIGIN_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// 主机商 __test 校验 Cookie 有效期约 6 小时，这里按 5 小时复用
+const CHALLENGE_COOKIE_TTL_MS = 5 * 60 * 60 * 1000;
 
 // 只允许站点生成的标准图片路径：/uploads/<数字或字母文件名>.<图片后缀>
 // 明确排除 /uploads/pending/（待审核图片），也天然阻断 ../ 等路径穿越。
@@ -77,6 +84,7 @@ function getStore() {
     globalThis.__animepic_edge_store__ = {
       lists: new Map(), // key: "pc/images" -> { lines, at }
       inflight: new Map(), // key -> Promise
+      challenge: { cookie: '', at: 0 }, // 源站浏览器校验 Cookie（__test=...）
     };
   }
   return globalThis.__animepic_edge_store__;
@@ -94,6 +102,86 @@ async function cancelBody(res) {
   } catch (_) {
     /* ignore */
   }
+}
+
+/* ---------------- 源站请求（自动处理主机商浏览器校验） ---------------- */
+
+function currentChallengeCookie() {
+  const st = getStore().challenge;
+  if (st && st.cookie && Date.now() - st.at < CHALLENGE_COOKIE_TTL_MS) {
+    return st.cookie;
+  }
+  return '';
+}
+
+function rememberChallengeCookie(value) {
+  getStore().challenge = { cookie: `__test=${value}`, at: Date.now() };
+}
+
+async function fetchWithTimeout(url, headers, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        ...headers,
+        'user-agent': ORIGIN_USER_AGENT,
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 请求源站；若遇到 InfinityFree/MyOwnFreeHost 的 slowAES 浏览器校验页，
+ * 计算出 __test Cookie 后自动重试一次。返回普通响应或重建的 HTML 响应。
+ */
+async function fetchFromOrigin(url, cfg, headers) {
+  let currentUrl = url;
+  let solved = false;
+
+  for (let hop = 0; hop < 5; hop++) {
+    const finalHeaders = { ...headers };
+    const cookie = currentChallengeCookie();
+    if (cookie) finalHeaders.cookie = cookie;
+
+    const res = await fetchWithTimeout(currentUrl, finalHeaders, cfg.upstreamTimeout);
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const isHtml = ct.includes('text/html') || ct.includes('application/xhtml');
+    if (!isHtml) return res;
+
+    const text = await res.text();
+    const challenge = detectChallenge(text);
+    if (!challenge) {
+      // 普通 HTML 页面（错误页等）：按原状态返回，交由调用方拒绝，绝不当作 TXT/图片写入缓存
+      return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
+
+    if (solved) {
+      throw new Error('origin browser challenge still present after solving');
+    }
+    const value = solveChallenge(challenge);
+    rememberChallengeCookie(value);
+    solved = true;
+
+    if (challenge.target) {
+      try {
+        const targetUrl = new URL(challenge.target, currentUrl);
+        const originHost = new URL(cfg.origin).host;
+        if (targetUrl.host === originHost) {
+          currentUrl = targetUrl.toString();
+        }
+      } catch (_) {
+        /* 保留原 URL */
+      }
+    }
+  }
+
+  throw new Error('too many hops while fetching origin');
 }
 
 /* ---------------- 通用请求工具 ---------------- */
@@ -151,37 +239,62 @@ function preflight(request) {
 
 /* ---------------- TXT 图库列表加载 ---------------- */
 
+function isValidListLine(line) {
+  if (/^https?:\/\//i.test(line)) {
+    try {
+      const u = new URL(line);
+      return IMAGE_PATH_RE.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  }
+  return IMAGE_PATH_RE.test(line);
+}
+
 function parseList(text) {
   const lines = [];
   const seen = new Set();
+  let invalid = 0;
   for (const raw of String(text || '').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
+    if (!isValidListLine(line)) {
+      invalid++;
+      continue;
+    }
     if (!seen.has(line)) {
       seen.add(line);
       lines.push(line);
     }
   }
+  if (invalid > 0) {
+    // 防止把 HTML 错误页/校验页当成列表缓存（例如整段 HTML 被当成一条“图片地址”）
+    const err = new Error(`origin list contains ${invalid} invalid line(s)`);
+    err.code = 'INVALID_LIST';
+    throw err;
+  }
   return lines;
 }
 
-async function fetchText(url, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        accept: 'text/plain,*/*;q=0.8',
-        'cache-control': 'no-cache',
-        'user-agent': 'AnimePic-EdgeOne-Proxy/1.0',
-      },
-    });
-  } finally {
-    clearTimeout(timer);
+async function fetchText(url, cfg) {
+  const res = await fetchFromOrigin(url, cfg, {
+    accept: 'text/plain,*/*;q=0.8',
+    'cache-control': 'no-cache',
+  });
+  if (!res.ok) {
+    const status = res.status;
+    await cancelBody(res);
+    const err = new Error(`origin txt responded ${status}`);
+    err.status = status;
+    throw err;
   }
+  const text = await res.text();
+  if (detectChallenge(text) || /^\s*<!doctype\s+html|<html[\s>]/i.test(text)) {
+    const err = new Error('origin returned HTML page instead of TXT list');
+    err.code = 'ORIGIN_HTML';
+    throw err;
+  }
+  return text;
 }
 
 /**
@@ -211,14 +324,7 @@ async function loadList(folder, name) {
 
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetchText(url, cfg.upstreamTimeout);
-        if (!res.ok) {
-          await cancelBody(res);
-          const err = new Error(`origin txt ${key} responded ${res.status}`);
-          err.status = res.status;
-          throw err;
-        }
-        const text = await res.text();
+        const text = await fetchText(url, cfg);
         const lines = parseList(text);
         store.lists.set(key, { lines, at: Date.now() });
         return { key, lines, cache: 'refresh', ageMs: 0 };
@@ -457,20 +563,11 @@ export async function handleInfoRequest(context) {
 async function fetchOriginImage(url, cfg) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), cfg.upstreamTimeout);
     try {
-      const res = await fetch(url, {
-        method: 'GET',
-        redirect: 'follow',
-        signal: controller.signal,
-        headers: {
-          accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          'cache-control': 'no-cache',
-          'user-agent': 'AnimePic-EdgeOne-Proxy/1.0',
-        },
+      const res = await fetchFromOrigin(url, cfg, {
+        accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'cache-control': 'no-cache',
       });
-      clearTimeout(timer);
       if (res.status >= 500 || res.status === 429 || res.status === 408) {
         await cancelBody(res);
         lastError = new Error(`origin image responded ${res.status}`);
@@ -482,7 +579,6 @@ async function fetchOriginImage(url, cfg) {
       }
       return res;
     } catch (err) {
-      clearTimeout(timer);
       lastError = err;
       if (attempt === 0) {
         await sleep(200);
@@ -594,6 +690,9 @@ export async function handleImageRequest(context) {
 /* 导出内部工具，便于本地测试 */
 export const __internal = {
   parseList,
+  isValidListLine,
+  fetchFromOrigin,
+  currentChallengeCookie,
   extractAcceleratedPath,
   buildAcceleratedUrl,
   getPublicOrigin,

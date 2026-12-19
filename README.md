@@ -34,6 +34,7 @@
 - 图库为空时返回 `404`，正文 `no images available`。
 - 仅允许 `/uploads/<字母数字文件名>.<jpg|jpeg|png|gif|webp|avif|bmp>`；`/uploads/pending/` 待审核目录与路径穿越请求一律 `404`。
 - 源站不可用时，API 在无可用缓存列表的情况下返回 `502`；图片代理返回 `502`，且不会被 CDN 长时间缓存。
+- 源站若被 InfinityFree 的浏览器校验页拦截，函数会自动解析 `slowAES.decrypt(c,2,a,b)` 参数并计算 `__test` Cookie 重试；校验 Cookie 在实例内复用约 5 小时。若仍失败则按源站不可用处理（返回 `502` / 使用旧列表），不会把 HTML 校验页当成列表或图片缓存，也不会把它放进 `Location` 跳转地址。
 
 ## 目录结构
 
@@ -42,7 +43,8 @@
 ├── edgeone.json                   # Makers 配置：Node 版本、边缘缓存、函数超时
 └── cloud-functions
     ├── _lib
-    │   └── core.js                # 公共逻辑：TXT 列表缓存、随机选图、图片代理
+    │   ├── core.js                # 公共逻辑：TXT 列表缓存、随机选图、图片代理
+    │   └── challenge.js           # 主机商浏览器校验（slowAES / __test Cookie）求解
     ├── api
     │   ├── pc.js                  # /api/pc
     │   ├── pe.js                  # /api/pe
