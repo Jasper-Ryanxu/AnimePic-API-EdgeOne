@@ -23,7 +23,9 @@
 | `/api/pe` | 随机竖图，302 跳转 |
 | `/api/pe?type=young` | 只返回青少年适应的竖图 |
 | `/api/pe?json=1` | 以 JSON 返回竖图地址 |
-| `/api/auto` | 在横图、竖图全量列表中随机返回 |
+| `/api/auto` | 按访问设备自适应：**电脑返回随机横图（`pc`）**，**手机返回随机竖图（`pe`）**，302 跳转 |
+| `/api/auto?device=pc\|pe` | 强制指定返回横图 / 竖图（不传时按 User-Agent 自动判断；也支持 `desktop` / `mobile`） |
+| `/api/auto?type=young` | 自适应图库中只返回青少年适应的图片 |
 | `/api/auto?json=1` | 以 JSON 返回自适应图片地址 |
 | `/api/info` | 返回当前源站配置、缓存策略与各图库列表缓存状态 |
 | `/api/list` | 返回图库全部图片地址列表（供预热脚本与调试），支持 `?folder=pc\|pe\|auto`、`?format=txt` |
@@ -32,6 +34,8 @@
 行为与原站保持一致：
 
 - 带任意 `json` 查询参数（如 `?json=1`）时返回 JSON `{"url": "..."}`；否则返回 `302`，`Location` 为图片地址。
+- 随机接口响应统一带 `Cache-Control: no-store`，浏览器/CDN 不会缓存 API 结果；每次请求都会重新随机选图。
+- `/api/auto` 按设备选择图库（电脑 → `pc/images`，手机 → `pe/images`），不再把横图和竖图混在一起随机，因此电脑端不会返回竖图；可用 `?device=pc` 或 `?device=pe` 强制指定。
 - 图库为空时返回 `404`，正文 `no images available`。
 - 仅允许 `/uploads/<字母数字文件名>.<jpg|jpeg|png|gif|webp|avif|bmp>`；`/uploads/pending/` 待审核目录与路径穿越请求一律 `404`。
 - 源站不可用时，API 在无可用缓存列表的情况下返回 `502`；图片代理返回 `502`，且不会被 CDN 长时间缓存。

@@ -603,6 +603,29 @@ function buildAcceleratedUrl(request, line) {
 /* ---------------- /api/pc、/api/pe、/api/auto ---------------- */
 
 /**
+ * 判断是否为手机端访问（UA 客户端提示优先，其次 User-Agent 关键字）。
+ * 用于 /api/auto 自适应：电脑返回横图，手机返回竖图。
+ */
+function isMobileRequest(request) {
+  if ((request.headers.get('sec-ch-ua-mobile') || '').trim() === '?1') {
+    return true;
+  }
+  const ua = (request.headers.get('user-agent') || '').toLowerCase();
+  return /mobi|iphone|ipod|windows phone|iemobile|blackberry|opera mini|webos|symbian/.test(ua);
+}
+
+/**
+ * /api/auto 的图库目录：电脑 → pc（横图），手机 → pe（竖图）。
+ * 支持 ?device=pc 或 ?device=pe 强制指定。
+ */
+function autoFolderForRequest(request, reqUrl) {
+  const device = (reqUrl.searchParams.get('device') || '').trim().toLowerCase();
+  if (device === 'pc' || device === 'desktop') return 'pc';
+  if (device === 'pe' || device === 'mobile' || device === 'phone') return 'pe';
+  return isMobileRequest(request) ? 'pe' : 'pc';
+}
+
+/**
  * 随机图片接口处理器。
  * @param {object} context EdgeOne EventContext
  * @param {{ folder?: 'pc'|'pe', allowYoung?: boolean, auto?: boolean }} options
@@ -619,13 +642,16 @@ export async function handleRandomRequest(context, options) {
   const opts = options || {};
   const reqUrl = new URL(request.url);
   const wantJson = reqUrl.searchParams.has('json');
+  const wantYoung = reqUrl.searchParams.get('type') === 'young';
 
   const specs = [];
   if (opts.auto) {
-    specs.push('pc/images', 'pe/images');
+    // 按设备自适应选库，避免把横图、竖图合并随机后电脑端也返回竖图
+    const folder = autoFolderForRequest(request, reqUrl);
+    specs.push(`${folder}/${wantYoung ? 'young' : 'images'}`);
   } else {
     const folder = opts.folder === 'pe' ? 'pe' : 'pc';
-    const isYoung = !!opts.allowYoung && reqUrl.searchParams.get('type') === 'young';
+    const isYoung = !!opts.allowYoung && wantYoung;
     specs.push(`${folder}/${isYoung ? 'young' : 'images'}`);
   }
 
@@ -754,7 +780,7 @@ export async function handleInfoRequest(context) {
       endpoints: {
         pc: ['/api/pc', '/api/pc?type=young', '/api/pc?json=1'],
         pe: ['/api/pe', '/api/pe?type=young', '/api/pe?json=1'],
-        auto: ['/api/auto', '/api/auto?json=1'],
+        auto: ['/api/auto', '/api/auto?json=1', '/api/auto?device=pc', '/api/auto?device=pe'],
         list: '/api/list',
         image: '/uploads/<id>.<ext>',
       },
